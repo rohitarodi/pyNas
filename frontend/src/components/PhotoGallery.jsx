@@ -2,11 +2,12 @@ import React, { useState } from 'react'
 import PhotoModal from './PhotoModal'
 import './PhotoGallery.css'
 
-const PhotoGallery = ({ photos }) => {
+const PhotoGallery = ({ photos, selectionMode, selectedPhotos, onSelectPhoto, onDeletePhoto }) => {
   const [selectedPhoto, setSelectedPhoto] = useState(null)
   const [modalOpen, setModalOpen] = useState(false)
 
   const openModal = (photo) => {
+    if (selectionMode) return // Don't open modal in selection mode
     setSelectedPhoto(photo)
     setModalOpen(true)
   }
@@ -43,7 +44,43 @@ const PhotoGallery = ({ photos }) => {
     <>
       <div className="photo-gallery">
         {photos.map((photo) => (
-          <div key={photo.id} className="photo-card" onClick={() => openModal(photo)}>
+          <div 
+            key={photo.id} 
+            className={`photo-card ${selectionMode ? 'selection-mode' : ''} ${selectedPhotos?.includes(photo.id) ? 'selected' : ''}`}
+            onClick={() => {
+              if (selectionMode) {
+                onSelectPhoto(photo.id)
+              } else {
+                openModal(photo)
+              }
+            }}
+          >
+            {selectionMode && (
+              <div className="selection-checkbox">
+                <input 
+                  type="checkbox" 
+                  checked={selectedPhotos?.includes(photo.id) || false}
+                  onChange={() => onSelectPhoto(photo.id)}
+                  onClick={(e) => e.stopPropagation()}
+                />
+              </div>
+            )}
+            
+            {!selectionMode && (
+              <div className="photo-actions">
+                <button 
+                  className="delete-btn"
+                  onClick={(e) => {
+                    e.stopPropagation()
+                    onDeletePhoto(photo.id)
+                  }}
+                  title="Delete photo"
+                >
+                  🗑️
+                </button>
+              </div>
+            )}
+
             <div className="photo-thumbnail">
               <img
                 src={photo.thumbnail_url}

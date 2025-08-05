@@ -2,7 +2,7 @@ import React, { useState, useCallback } from 'react'
 import { useDropzone } from 'react-dropzone'
 import './PhotoUpload.css'
 
-const PhotoUpload = ({ onUploadSuccess, token }) => {
+const PhotoUpload = ({ onUploadSuccess }) => {
   const [uploading, setUploading] = useState(false)
   const [uploadProgress, setUploadProgress] = useState({})
 
@@ -19,9 +19,6 @@ const PhotoUpload = ({ onUploadSuccess, token }) => {
     try {
       const response = await fetch('/api/upload', {
         method: 'POST',
-        headers: {
-          'Authorization': `Bearer ${token}`
-        },
         body: formData,
       })
 
@@ -67,7 +64,7 @@ const PhotoUpload = ({ onUploadSuccess, token }) => {
           <div className="upload-status">
             <div className="spinner"></div>
             <p>Uploading and processing photos...</p>
-            <p className="upload-note">This may take a moment while we extract metadata and detect faces</p>
+            <p className="upload-note">This may take a moment while we extract metadata</p>
           </div>
         ) : (
           <div className="upload-prompt">

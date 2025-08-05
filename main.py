@@ -1,7 +1,7 @@
 from fastapi import FastAPI, File, UploadFile, HTTPException, Depends, Query
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.security import HTTPBearer
 from sqlalchemy.orm import Session
 from pydantic import BaseModel
@@ -11,10 +11,12 @@ from pathlib import Path
 from typing import List, Optional
 import uuid
 from datetime import datetime, timedelta
+import zipfile
+import io
 
 from models import create_tables, get_db, Photo
 from photo_service import PhotoService
-from auth import authenticate_user, create_access_token, verify_token, ACCESS_TOKEN_EXPIRE_MINUTES
+# Authentication removed for ultra-lite version
 
 app = FastAPI(title="PyNAS Photo Server", version="1.0.0")
 
@@ -34,10 +36,6 @@ photo_service = PhotoService()
 # Create database tables on startup
 create_tables()
 
-class LoginRequest(BaseModel):
-    username: str
-    password: str
-
 @app.get("/api/")
 async def api_root():
     return {"message": "PyNAS Photo Server API", "version": "1.0.0"}
@@ -46,23 +44,8 @@ async def api_root():
 async def health_check():
     return {"status": "healthy", "timestamp": datetime.now().isoformat()}
 
-@app.post("/api/login")
-async def login(login_data: LoginRequest):
-    user = authenticate_user(login_data.username, login_data.password)
-    if not user:
-        raise HTTPException(
-            status_code=401,
-            detail="Incorrect username or password",
-            headers={"WWW-Authenticate": "Bearer"},
-        )
-    access_token_expires = timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES)
-    access_token = create_access_token(
-        data={"sub": user["username"]}, expires_delta=access_token_expires
-    )
-    return {"access_token": access_token, "token_type": "bearer"}
-
 @app.post("/api/upload")
-async def upload_photos(files: List[UploadFile] = File(...), db: Session = Depends(get_db), current_user: str = Depends(verify_token)):
+async def upload_photos(files: List[UploadFile] = File(...), db: Session = Depends(get_db)):
     uploaded_photos = []
     
     for file in files:
@@ -80,8 +63,8 @@ async def upload_photos(files: List[UploadFile] = File(...), db: Session = Depen
             # Extract metadata
             exif_data = photo_service.extract_exif_data(file_path)
             
-            # Detect faces
-            faces_count, face_data = photo_service.detect_faces(file_path)
+            # Skip face detection for lite version
+            faces_count, face_data = 0, "[]"
             
             # Create thumbnail
             photo_service.create_thumbnail(file_path, filename)
@@ -100,8 +83,8 @@ async def upload_photos(files: List[UploadFile] = File(...), db: Session = Depen
                 longitude=exif_data.get('longitude'),
                 width=exif_data.get('width'),
                 height=exif_data.get('height'),
-                faces_detected=faces_count,
-                face_data=face_data
+                faces_detected=0,
+                face_data="[]"
             )
             
             db.add(photo)
@@ -127,8 +110,7 @@ async def upload_photos(files: List[UploadFile] = File(...), db: Session = Depen
 async def get_photos(
     skip: int = Query(0, ge=0),
     limit: int = Query(50, ge=1, le=100),
-    db: Session = Depends(get_db),
-    current_user: str = Depends(verify_token)
+    db: Session = Depends(get_db)
 ):
     photos = db.query(Photo).offset(skip).limit(limit).all()
     
@@ -155,7 +137,7 @@ async def get_photos(
     return {"photos": photo_list, "total": len(photo_list)}
 
 @app.get("/api/photo/{photo_id}")
-async def get_photo(photo_id: int, db: Session = Depends(get_db), current_user: str = Depends(verify_token)):
+async def get_photo(photo_id: int, db: Session = Depends(get_db)):
     photo = db.query(Photo).filter(Photo.id == photo_id).first()
     if not photo:
         raise HTTPException(status_code=404, detail="Photo not found")
@@ -178,6 +160,147 @@ async def get_photo(photo_id: int, db: Session = Depends(get_db), current_user: 
         "thumbnail_url": f"/uploads/thumbnails/{photo.filename}",
         "image_url": f"/uploads/photos/{photo.filename}"
     }
+
+@app.delete("/api/photo/{photo_id}")
+async def delete_photo(photo_id: int, db: Session = Depends(get_db)):
+    photo = db.query(Photo).filter(Photo.id == photo_id).first()
+    if not photo:
+        raise HTTPException(status_code=404, detail="Photo not found")
+    
+    # Delete files
+    deleted_files = []
+    try:
+        # Delete main photo file
+        photo_path = Path(photo.file_path)
+        print(f"Attempting to delete photo: {photo_path}")
+        if photo_path.exists():
+            photo_path.unlink()
+            deleted_files.append(f"photo: {photo_path}")
+        else:
+            print(f"Photo file not found: {photo_path}")
+        
+        # Delete thumbnail - construct path properly
+        thumbnail_path = UPLOAD_DIR / "thumbnails" / photo.filename
+        print(f"Attempting to delete thumbnail: {thumbnail_path}")
+        if thumbnail_path.exists():
+            thumbnail_path.unlink()
+            deleted_files.append(f"thumbnail: {thumbnail_path}")
+        else:
+            print(f"Thumbnail file not found: {thumbnail_path}")
+            
+    except Exception as e:
+        print(f"Error deleting files: {e}")
+        raise HTTPException(status_code=500, detail=f"Error deleting files: {str(e)}")
+    
+    # Delete from database
+    db.delete(photo)
+    db.commit()
+    
+    return {"message": "Photo deleted successfully", "deleted_files": deleted_files}
+
+class BulkDeleteRequest(BaseModel):
+    photo_ids: List[int]
+
+@app.post("/api/photos/bulk-delete")
+async def bulk_delete_photos(request: BulkDeleteRequest, db: Session = Depends(get_db)):
+    photos = db.query(Photo).filter(Photo.id.in_(request.photo_ids)).all()
+    
+    deleted_count = 0
+    deleted_files = []
+    
+    for photo in photos:
+        try:
+            # Delete main photo file
+            photo_path = Path(photo.file_path)
+            print(f"Bulk delete - attempting to delete photo: {photo_path}")
+            if photo_path.exists():
+                photo_path.unlink()
+                deleted_files.append(f"photo: {photo_path}")
+            
+            # Delete thumbnail
+            thumbnail_path = UPLOAD_DIR / "thumbnails" / photo.filename
+            print(f"Bulk delete - attempting to delete thumbnail: {thumbnail_path}")
+            if thumbnail_path.exists():
+                thumbnail_path.unlink()
+                deleted_files.append(f"thumbnail: {thumbnail_path}")
+            
+            # Delete from database
+            db.delete(photo)
+            deleted_count += 1
+        except Exception as e:
+            print(f"Error deleting photo {photo.id}: {e}")
+    
+    db.commit()
+    return {"message": f"Successfully deleted {deleted_count} photos", "deleted_files": deleted_files}
+
+class BulkDownloadRequest(BaseModel):
+    photo_ids: List[int]
+
+@app.post("/api/photos/bulk-download")
+async def bulk_download_photos(request: BulkDownloadRequest, db: Session = Depends(get_db)):
+    photos = db.query(Photo).filter(Photo.id.in_(request.photo_ids)).all()
+    
+    if not photos:
+        raise HTTPException(status_code=404, detail="No photos found")
+    
+    # Create zip file in memory
+    zip_buffer = io.BytesIO()
+    
+    with zipfile.ZipFile(zip_buffer, 'w', zipfile.ZIP_DEFLATED) as zip_file:
+        for photo in photos:
+            photo_path = Path(photo.file_path)
+            if photo_path.exists():
+                # Use original filename for download
+                zip_file.write(photo_path, photo.original_filename)
+    
+    zip_buffer.seek(0)
+    
+    # Return as streaming response
+    return StreamingResponse(
+        io.BytesIO(zip_buffer.read()),
+        media_type="application/zip",
+        headers={"Content-Disposition": f"attachment; filename=photos_{datetime.now().strftime('%Y%m%d_%H%M%S')}.zip"}
+    )
+
+@app.get("/api/storage")
+async def get_storage_info():
+    try:
+        # Get disk usage for uploads directory
+        upload_path = UPLOAD_DIR
+        stat = shutil.disk_usage(upload_path)
+        
+        total_bytes = stat.total
+        used_bytes = stat.total - stat.free
+        free_bytes = stat.free
+        
+        # Convert to human readable format
+        def bytes_to_human(bytes_val):
+            for unit in ['B', 'KB', 'MB', 'GB', 'TB']:
+                if bytes_val < 1024.0:
+                    return f"{bytes_val:.1f} {unit}"
+                bytes_val /= 1024.0
+            return f"{bytes_val:.1f} PB"
+        
+        # Calculate photos directory size
+        photos_size = 0
+        photos_dir = UPLOAD_DIR / "photos"
+        if photos_dir.exists():
+            for file_path in photos_dir.rglob('*'):
+                if file_path.is_file():
+                    photos_size += file_path.stat().st_size
+        
+        return {
+            "total": bytes_to_human(total_bytes),
+            "used": bytes_to_human(used_bytes),
+            "free": bytes_to_human(free_bytes),
+            "photos_size": bytes_to_human(photos_size),
+            "usage_percent": round((used_bytes / total_bytes) * 100, 1),
+            "total_bytes": total_bytes,
+            "free_bytes": free_bytes,
+            "used_bytes": used_bytes
+        }
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Error getting storage info: {str(e)}")
 
 # Mount static files AFTER all API routes
 app.mount("/uploads", StaticFiles(directory="uploads"), name="uploads")

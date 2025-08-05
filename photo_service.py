@@ -7,8 +7,7 @@ import exifread
 from datetime import datetime
 from typing import Optional, Tuple
 import json
-import cv2
-import numpy as np
+# Removed OpenCV and numpy imports for lite version
 
 class PhotoService:
     def __init__(self, upload_dir: str = "uploads"):
@@ -90,33 +89,8 @@ class PhotoService:
             return None
     
     def detect_faces(self, file_path: str) -> Tuple[int, str]:
-        """Detect faces in image and return count and face data"""
-        try:
-            # Load the cascade classifier
-            face_cascade = cv2.CascadeClassifier(cv2.data.haarcascades + 'haarcascade_frontalface_default.xml')
-            
-            # Read the image
-            img = cv2.imread(file_path)
-            gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
-            
-            # Detect faces
-            faces = face_cascade.detectMultiScale(gray, 1.1, 4)
-            
-            # Convert to list for JSON serialization
-            face_data = []
-            for (x, y, w, h) in faces:
-                face_data.append({
-                    'x': int(x),
-                    'y': int(y),
-                    'width': int(w),
-                    'height': int(h)
-                })
-            
-            return len(faces), json.dumps(face_data)
-        
-        except Exception as e:
-            print(f"Error detecting faces: {e}")
-            return 0, "[]"
+        """Face detection disabled in lite version"""
+        return 0, "[]"
     
     def create_thumbnail(self, file_path: str, filename: str, size: Tuple[int, int] = (300, 300)):
         """Create thumbnail for image"""
